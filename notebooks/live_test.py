@@ -32,24 +32,56 @@ LIVE_END    = datetime.date(2025, 5, 31)
 
 def download_live_prices(kite, tickers, token_map):
     """
-    Download Jan 2024 - May 2025 prices for all tickers.
-    Saves to data/prices_live.csv
+    Download ONLY Jan 2024 - May 2025 prices.
+    Explicitly bounded to live period only.
     """
     print(f"\ndownloading live prices: {LIVE_START} to {LIVE_END}")
 
-    from src.data import download_all_prices, clean_prices, save_prices
+    all_series = []
+    failed     = []
 
-    prices = download_all_prices(
-        kite       = kite,
-        tickers    = tickers,
-        token_map  = token_map,
-        start_date = LIVE_START,
-        end_date   = LIVE_END
-    )
+    for i, ticker in enumerate(tickers):
+        token = token_map.get(ticker)
+        if not token:
+            failed.append(ticker)
+            continue
 
-    prices = clean_prices(prices)
-    prices.to_csv("data/prices_live.csv")
-    print(f"saved live prices: {prices.shape}")
+        from src.data import download_single_stock
+        series = download_single_stock(
+            kite       = kite,
+            ticker     = ticker,
+            token      = token,
+            start_date = LIVE_START,
+            end_date   = LIVE_END
+        )
+
+        if series is not None and len(series) > 10:
+            all_series.append(series)
+        else:
+            failed.append(ticker)
+
+        if (i + 1) % 50 == 0:
+            print(f"  {i + 1}/{len(tickers)} done")
+
+    if not all_series:
+        raise ValueError("no live price data downloaded")
+
+    prices = pd.concat(all_series, axis=1, sort=True)
+    prices.index = pd.to_datetime(prices.index)
+    prices = prices.sort_index()
+    prices = prices[~prices.index.duplicated(keep="last")]
+
+    # verify date range
+    print(f"live prices date range: {prices.index[0].date()} to {prices.index[-1].date()}")
+    print(f"live prices shape: {prices.shape}")
+
+    # double check — should only have dates from 2024 onwards
+    pre_2024 = prices[prices.index < "2024-01-01"]
+    if len(pre_2024) > 0:
+        print(f"warning: {len(pre_2024)} rows before 2024 — dropping them")
+        prices = prices[prices.index >= "2024-01-01"]
+
+    prices = prices.ffill().bfill()
     return prices
 
 
@@ -63,31 +95,45 @@ def load_live_prices():
 
 def build_combined_prices(historical_prices, live_prices):
     """
-    Combine historical (2005-2023) and live (2024-2025) prices.
-    We need the combined series to compute factors correctly —
-    momentum and volatility need historical context even for live months.
+    Combine historical and live prices correctly.
+    Live prices already contain full history from Zerodha cache —
+    we just need to extend historical with the new months.
     """
-    # align columns — only keep tickers present in both
+    # align to common tickers
     common_tickers = historical_prices.columns.intersection(live_prices.columns)
     print(f"common tickers in both periods: {len(common_tickers)}")
 
-    hist = historical_prices[common_tickers]
-    live = live_prices[common_tickers]
+    hist = historical_prices[common_tickers].copy()
+    live = live_prices[common_tickers].copy()
 
-    # remove overlap if any
-    live = live[live.index > hist.index[-1]]
+    # ensure both have datetime index
+    hist.index = pd.to_datetime(hist.index)
+    live.index = pd.to_datetime(live.index)
 
-    combined = pd.concat([hist, live])
+    print(f"historical rows: {len(hist)}")
+    print(f"live rows before filter: {len(live)}")
+
+    # keep only genuinely new dates from live
+    # anything after the last date in historical
+    hist_end   = hist.index.max()
+    live_new   = live[live.index > hist_end]
+
+    print(f"new rows from live (after {hist_end.date()}): {len(live_new)}")
+
+    if len(live_new) == 0:
+        print("warning: no new dates in live data beyond historical")
+        print("         check that live data was downloaded correctly")
+        return hist
+
+    combined = pd.concat([hist, live_new])
     combined = combined.sort_index()
     combined = combined[~combined.index.duplicated(keep="last")]
 
     print(f"combined price series: {combined.shape}")
     print(f"  historical: {hist.index[0].date()} to {hist.index[-1].date()}")
-    print(f"  live:       {live.index[0].date()} to {live.index[-1].date()}")
+    print(f"  new live:   {live_new.index[0].date()} to {live_new.index[-1].date()}")
 
     return combined
-
-
 # ─── STEP 3: TRAIN MODEL ON FULL HISTORICAL DATA ──────────────────────────────
 
 def train_final_model(factor_table):
@@ -123,30 +169,88 @@ def train_final_model(factor_table):
 
 def generate_live_predictions(model, combined_prices, factor_table_historical):
     """
-    Generate predictions for each month in the live period (2024-2025).
-
-    For each live month:
-    1. compute factor scores using combined price history
-    2. predict using the trained model
-    3. record prediction alongside actual return (if available)
+    Generate predictions for each month in the live period.
+    Handles target computation carefully for live months.
     """
     print("\ngenerating live predictions...")
 
-    # build factor table for combined period
-    # this gives us factor scores for 2024-2025 months
-    combined_factors = build_factor_table(combined_prices)
+    # build factor table for combined period WITHOUT dropping NaN targets
+    # we need to keep live months even if their target is NaN
+    print("resampling to monthly prices...")
+    monthly_prices = get_monthly_prices(combined_prices)
 
-    # filter to live period only
+    print("\nDEBUG monthly price series:")
+    print(f"monthly prices shape: {monthly_prices.shape}")
+    print(f"\nlast 6 monthly rows, first 5 tickers:")
+    print(monthly_prices.tail(6).iloc[:, :5])
+    print(f"\nmissing values in last 6 months:")
+    print(monthly_prices.tail(6).isnull().sum().sum())
+    print(f"\nunique values in last month:")
+    print(monthly_prices.iloc[-1].nunique())
+
+    print("computing factors...")
+    momentum_6m    = compute_momentum_6m(monthly_prices)
+    momentum_3m    = compute_momentum_3m(monthly_prices)
+    reversal       = compute_reversal(monthly_prices)
+    volatility     = compute_volatility(combined_prices)
+    size           = compute_size(monthly_prices)
+    price_to_high  = compute_price_to_high(monthly_prices)
+    mean_reversion = compute_mean_reversion(monthly_prices)
+    target         = compute_target(monthly_prices)
+
+    print("normalizing factors cross-sectionally...")
+    momentum_6m    = cross_sectional_normalize(momentum_6m)
+    momentum_3m    = cross_sectional_normalize(momentum_3m)
+    reversal       = cross_sectional_normalize(reversal)
+    volatility     = cross_sectional_normalize(volatility)
+    size           = cross_sectional_normalize(size)
+    price_to_high  = cross_sectional_normalize(price_to_high)
+    mean_reversion = cross_sectional_normalize(mean_reversion)
+
+    def stack(df, name):
+        return df.stack().rename(name)
+
+    combined_factors = pd.concat([
+        stack(momentum_6m,    "momentum_6m"),
+        stack(momentum_3m,    "momentum_3m"),
+        stack(reversal,       "reversal"),
+        stack(volatility,     "volatility"),
+        stack(size,           "size"),
+        stack(price_to_high,  "price_to_high"),
+        stack(mean_reversion, "mean_reversion"),
+        stack(target,         "target"),
+    ], axis=1)
+
+    combined_factors.index.names = ["date", "ticker"]
+    combined_factors = combined_factors.reset_index()
+
+    # drop rows where FEATURES are NaN but keep rows where only target is NaN
+    # this preserves live months that don't have a known next-month return yet
+    combined_factors = combined_factors.dropna(subset=FEATURES)
+
+    # filter to live period
     live_factors = combined_factors[
         combined_factors["date"] >= "2024-01-01"
     ].copy()
 
     print(f"live factor rows: {len(live_factors)}")
     print(f"live months: {live_factors['date'].nunique()}")
+    print(f"months with known targets: {live_factors.dropna(subset=['target'])['date'].nunique()}")
+    print(f"months with unknown targets: {live_factors[live_factors['target'].isna()]['date'].nunique()}")
 
     # generate predictions
     X_live = live_factors[FEATURES]
     live_factors["predicted"] = model.predict(X_live)
+    
+    # debug: check factor score distribution in live period
+    print("\nDEBUG — factor score distribution for most recent live month:")
+    latest_month = live_factors["date"].max()
+    latest       = live_factors[live_factors["date"] == latest_month]
+    print(latest[FEATURES].describe())
+    print(f"\nunique predicted values: {live_factors['predicted'].nunique()}")
+    print(f"predicted value range: {live_factors['predicted'].min():.6f} to {live_factors['predicted'].max():.6f}")
+    print(f"\nsample of live factor scores:")
+    print(latest[["ticker"] + FEATURES].head(10).to_string())
 
     return live_factors, combined_factors
 
@@ -163,15 +267,18 @@ def evaluate_live_performance(live_predictions):
     For the most recent month where next month's return isn't known yet
     we just show the predictions — what the model would buy/short.
     """
+    
     print("\n" + "=" * 60)
     print("LIVE TEST RESULTS — Jan 2024 to May 2025")
     print("=" * 60)
 
     # separate months where target is known vs unknown
-    known   = live_predictions.dropna(subset=["target"])
-    unknown = live_predictions[live_predictions["target"].isna()]
+    # months where we know the actual return (target is not NaN)
+    known   = live_predictions[live_predictions["target"].notna()].copy()
+    # months where we don't know yet (most recent prediction)
+    unknown = live_predictions[live_predictions["target"].isna()].copy()
 
-    print(f"\nmonths with known outcomes: {known['date'].nunique()}")
+    print(f"\nmonths with known outcomes:   {known['date'].nunique()}")
     print(f"months with unknown outcomes: {unknown['date'].nunique()}")
 
     if len(known) > 0:
@@ -184,6 +291,7 @@ def evaluate_live_performance(live_predictions):
             monthly_ic.append({"date": date, "ic": ic})
 
         ic_df      = pd.DataFrame(monthly_ic)
+        ic_df      = ic_df.dropna(subset=["ic"])
         mean_ic    = ic_df["ic"].mean()
         std_ic     = ic_df["ic"].std()
         n          = len(ic_df)
@@ -198,6 +306,7 @@ def evaluate_live_performance(live_predictions):
         print(f"  months:       {n}")
 
         # monthly IC table
+        ic_df = ic_df.dropna(subset=["ic", "date"])
         print(f"\nmonthly IC breakdown:")
         print(f"  {'month':<12} {'IC':>8} {'signal'}")
         print(f"  {'-'*35}")
@@ -323,6 +432,14 @@ if __name__ == "__main__":
     print("=" * 60)
 
     combined_prices = build_combined_prices(historical_prices, live_prices)
+    print(f"\nDEBUG combined prices:")
+    print(f"  total rows: {combined_prices.shape[0]}")
+    print(f"  historical rows: {historical_prices.shape[0]}")
+    print(f"  live rows: {live_prices.shape[0]}")
+    print(f"  expected rows: ~{historical_prices.shape[0] + live_prices.shape[0] - 1}")
+    print(f"  first date: {combined_prices.index[0]}")
+    print(f"  last date: {combined_prices.index[-1]}")
+    print(f"  date range length check: {(combined_prices.index[-1] - combined_prices.index[0]).days} days")
 
     # ── train final model ───────────────────────────────────────────────────
     print("\n" + "=" * 60)
@@ -362,3 +479,5 @@ if __name__ == "__main__":
     print("\n" + "=" * 60)
     print("LIVE TEST COMPLETE")
     print("=" * 60)
+    
+    
